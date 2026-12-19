@@ -10,7 +10,9 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
+import androidx.media3.common.util.UnstableApi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -19,9 +21,14 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import studio.fletch.clipper.MainActivity
+import studio.fletch.clipper.render.MediaLibrary
+import studio.fletch.clipper.render.ThumbnailHelper
+import studio.fletch.clipper.render.VideoClipRenderer
 import studio.fletch.clipper.vault.KeyVault
+import java.io.File
 import java.util.Locale
 
+@OptIn(UnstableApi::class)
 class ClipForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var currentJob: Job? = null
@@ -34,32 +41,60 @@ class ClipForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_CANCEL) {
-            currentJob?.cancel()
-            currentJob = null
-            ClipJobManager.setError("Analysis canceled.")
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_CANCEL -> {
+                currentJob?.cancel()
+                currentJob = null
+                ClipJobManager.setError("Job canceled.")
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_EXPORT_CLIP -> {
+                startForegroundSafe("Exporting vertical clip on GPU...")
+                if (currentJob?.isActive == true) return START_NOT_STICKY
+                val req = ClipJobManager.pendingExport
+                if (req == null) {
+                    ClipJobManager.setError("Missing export request.")
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                runExportJob(req)
+                return START_NOT_STICKY
+            }
+            ACTION_DOWNLOAD_GAMEPLAY -> {
+                startForegroundSafe("Downloading gameplay B-roll...")
+                if (currentJob?.isActive == true) return START_NOT_STICKY
+                val url = intent.getStringExtra(EXTRA_URL).orEmpty().trim()
+                if (url.isBlank()) {
+                    ClipJobManager.setError("Paste a YouTube gameplay link first.")
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                runGameplayDownloadJob(url)
+                return START_NOT_STICKY
+            }
+            else -> {
+                val url = intent?.getStringExtra(EXTRA_URL).orEmpty().trim()
+                val brief = intent?.getStringExtra(EXTRA_BRIEF).orEmpty()
+                val clipCount = intent?.getIntExtra(EXTRA_CLIP_COUNT, 3) ?: 3
+                startForegroundSafe("Preparing Fletch AI pipeline...")
+                if (currentJob?.isActive == true) return START_NOT_STICKY
+                if (url.isBlank()) {
+                    ClipJobManager.setError("Paste a YouTube link first.")
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                runAnalyzeJob(url, brief, clipCount)
+                return START_NOT_STICKY
+            }
         }
+    }
 
-        val url = intent?.getStringExtra(EXTRA_URL).orEmpty().trim()
-        val brief = intent?.getStringExtra(EXTRA_BRIEF).orEmpty()
-        val clipCount = intent?.getIntExtra(EXTRA_CLIP_COUNT, 3) ?: 3
-
-        startForegroundSafe("Preparing Fletch AI pipeline...")
-
-        if (currentJob?.isActive == true) {
-            return START_NOT_STICKY
-        }
-
-        if (url.isBlank()) {
-            ClipJobManager.setError("Paste a YouTube link first.")
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
+    private fun runAnalyzeJob(url: String, brief: String, clipCount: Int) {
         currentJob = serviceScope.launch {
             try {
                 val vault = KeyVault(applicationContext)
@@ -69,21 +104,21 @@ class ClipForegroundService : Service() {
                     throw IllegalStateException("Add both Groq and Gemini keys in the Vault tab first.")
                 }
 
-                updateStage(0.15f, "1/4 Reading video metadata & YouTube replay heatmap...")
+                updateStage("analyze", 0.15f, "1/4 Reading video metadata & YouTube replay heatmap...")
                 val meta = YtDlpService.fetchMetadata(applicationContext, url) { msg ->
-                    updateStage(0.22f, msg)
+                    updateStage("analyze", 0.22f, msg)
                 }
 
-                updateStage(0.40f, "2/4 Pulling lightweight audio (${meta.title.take(28)})...")
+                updateStage("analyze", 0.40f, "2/4 Pulling lightweight audio (${meta.title.take(28)})...")
                 val audioFile = YtDlpService.downloadAudio(applicationContext, url) { msg ->
-                    updateStage(0.50f, msg)
+                    updateStage("analyze", 0.50f, msg)
                 }
 
                 val mb = String.format(Locale.US, "%.1f", audioFile.length() / (1024.0 * 1024.0))
-                updateStage(0.70f, "3/4 Transcribing ${mb}MB audio via Groq Whisper...")
-                val transcript = GroqWhisperClient.transcribe(groqKey, audioFile) { p, msg -> updateStage(p, msg) }
+                updateStage("analyze", 0.70f, "3/4 Transcribing ${mb}MB audio via Groq Whisper...")
+                val transcript = GroqWhisperClient.transcribe(groqKey, audioFile)
 
-                updateStage(0.88f, "4/4 Scoring top $clipCount viral hooks via Gemini...")
+                updateStage("analyze", 0.88f, "4/4 Scoring top $clipCount viral hooks via Gemini...")
                 val (modelUsed, hooks) = HookScorerClient.rankHooks(
                     geminiKey = geminiKey,
                     groqKey = groqKey,
@@ -93,7 +128,7 @@ class ClipForegroundService : Service() {
                     clipCount = clipCount
                 )
 
-                ClipJobManager.setComplete(
+                ClipJobManager.setAnalysisComplete(
                     AnalysisResult(
                         videoTitle = meta.title,
                         durationSec = meta.durationSec,
@@ -115,8 +150,84 @@ class ClipForegroundService : Service() {
                 stopSelf()
             }
         }
+    }
 
-        return START_NOT_STICKY
+    private fun runExportJob(req: ExportRequest) {
+        currentJob = serviceScope.launch {
+            try {
+                val resLabel = if (req.config.highRes1080p) "1080p" else "720p"
+                updateStage("export", 0.12f, "1/3 Downloading $resLabel source video (cached for all hooks)...")
+                val sourceFile = YtDlpService.downloadSourceVideo(
+                    context = applicationContext,
+                    url = req.videoUrl,
+                    highRes1080p = req.config.highRes1080p
+                ) { msg ->
+                    updateStage("export", 0.22f, msg)
+                }
+
+                val outTmp = File(cacheDir, "fletch_render_out.mp4")
+                updateStage("export", 0.30f, "2/3 Rendering 9:16 clip + captions on GPU (0%)...")
+                VideoClipRenderer.renderClip(
+                    context = applicationContext,
+                    sourceVideo = sourceFile,
+                    startSec = req.startSec,
+                    endSec = req.endSec,
+                    words = req.words,
+                    config = req.config,
+                    outputFile = outTmp
+                ) { pct ->
+                    val scaled = 0.30f + (pct / 100f) * 0.62f
+                    updateStage("export", scaled, "2/3 Rendering 9:16 clip + captions on GPU ($pct%)...")
+                }
+
+                updateStage("export", 0.94f, "3/3 Saving MP4 + 9:16 cover thumbnail to Gallery...")
+                val slug = req.clipTitle
+                    .replace(Regex("[^A-Za-z0-9]+"), "_")
+                    .trim('_')
+                    .take(28)
+                    .ifBlank { "Fletch_Clip" }
+                val baseName = "${slug}_${System.currentTimeMillis() % 10000}"
+
+                MediaLibrary.saveMp4ToGallery(applicationContext, outTmp, "$baseName.mp4")
+                ThumbnailHelper.saveCoverThumbnailToGallery(applicationContext, outTmp, baseName)
+                runCatching { outTmp.delete() }
+
+                ClipJobManager.setExportComplete(
+                    "Exported $baseName.mp4 to Movies/Fletch & cover thumbnail to Pictures/Fletch!"
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                ClipJobManager.setError(t.message ?: t.javaClass.simpleName)
+            } finally {
+                ClipJobManager.pendingExport = null
+                currentJob = null
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }
+    }
+
+    private fun runGameplayDownloadJob(url: String) {
+        currentJob = serviceScope.launch {
+            try {
+                updateStage("gameplay", 0.20f, "Downloading gameplay B-roll to permanent library...")
+                val saved = YtDlpService.downloadGameplayVideo(applicationContext, url) { msg ->
+                    updateStage("gameplay", 0.55f, msg)
+                }
+                ClipJobManager.setGameplayComplete(
+                    "Saved ${saved.nameWithoutExtension} to Gameplay Library!"
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                ClipJobManager.setError(t.message ?: t.javaClass.simpleName)
+            } finally {
+                currentJob = null
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -124,8 +235,8 @@ class ClipForegroundService : Service() {
         super.onDestroy()
     }
 
-    private fun updateStage(progress: Float, message: String) {
-        ClipJobManager.setRunning(progress, message)
+    private fun updateStage(task: String, progress: Float, message: String) {
+        ClipJobManager.setRunning(task, progress, message)
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(NOTIF_ID, buildNotification(message))
     }
@@ -141,14 +252,13 @@ class ClipForegroundService : Service() {
 
     private fun ensureChannel() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val existing = nm.getNotificationChannel(CHANNEL_ID)
-        if (existing == null) {
+        if (nm.getNotificationChannel(CHANNEL_ID) == null) {
             val ch = NotificationChannel(
                 CHANNEL_ID,
-                "Fletch Clipping Jobs",
+                "Fletch Clipping & Export Jobs",
                 NotificationManager.IMPORTANCE_LOW
             )
-            ch.description = "Keeps YouTube extraction and AI hook scoring running in the background"
+            ch.description = "Keeps AI hook finding, gameplay downloads, and GPU exports running"
             nm.createNotificationChannel(ch)
         }
     }
@@ -176,17 +286,35 @@ class ClipForegroundService : Service() {
         private const val CHANNEL_ID = "fletch_clip_jobs"
         private const val NOTIF_ID = 4101
         private const val ACTION_START = "studio.fletch.clipper.ACTION_START"
+        private const val ACTION_EXPORT_CLIP = "studio.fletch.clipper.ACTION_EXPORT_CLIP"
+        private const val ACTION_DOWNLOAD_GAMEPLAY = "studio.fletch.clipper.ACTION_DOWNLOAD_GAMEPLAY"
         private const val ACTION_CANCEL = "studio.fletch.clipper.ACTION_CANCEL"
         private const val EXTRA_URL = "extra_url"
         private const val EXTRA_BRIEF = "extra_brief"
         private const val EXTRA_CLIP_COUNT = "extra_clip_count"
 
-        fun start(context: Context, url: String, brief: String, clipCount: Int) {
+        fun startAnalyze(context: Context, url: String, brief: String, clipCount: Int) {
             val intent = Intent(context, ClipForegroundService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_URL, url)
                 putExtra(EXTRA_BRIEF, brief)
                 putExtra(EXTRA_CLIP_COUNT, clipCount)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun startExport(context: Context, request: ExportRequest) {
+            ClipJobManager.pendingExport = request
+            val intent = Intent(context, ClipForegroundService::class.java).apply {
+                action = ACTION_EXPORT_CLIP
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun startGameplayDownload(context: Context, url: String) {
+            val intent = Intent(context, ClipForegroundService::class.java).apply {
+                action = ACTION_DOWNLOAD_GAMEPLAY
+                putExtra(EXTRA_URL, url)
             }
             ContextCompat.startForegroundService(context, intent)
         }

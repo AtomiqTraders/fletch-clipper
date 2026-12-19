@@ -6,7 +6,9 @@ import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import studio.fletch.clipper.render.MediaLibrary
 import java.io.File
+import java.security.MessageDigest
 import kotlin.math.abs
 
 object YtDlpService {
@@ -44,7 +46,7 @@ object YtDlpService {
         ensureInit(context)
         try {
             runFetchMetadata(url, null)
-        } catch (firstErr: Throwable) {
+        } catch (_: Throwable) {
             if (!updatedThisSession) {
                 onStatus("1/4 Updating yt-dlp (nightly) and retrying metadata...")
                 runCatching { updateBinary(context) }
@@ -119,58 +121,162 @@ object YtDlpService {
     ): File = withContext(Dispatchers.IO) {
         ensureInit(context)
         val workDir = File(context.cacheDir, "fletch_audio_work")
-
-        val fmtAudio = "worstaudio[ext=m4a]/worstaudio[ext=webm]/worstaudio/bestaudio[filesize<24M]/18"
-        val attempts: List<Pair<String, YoutubeDLRequest.() -> Unit>> = listOf(
-            "android_vr" to {
-                addOption("--extractor-args", "youtube:player_client=android_vr")
-                addOption("-f", fmtAudio)
-            },
-            "android_sdkless" to {
-                addOption("--extractor-args", "youtube:player_client=android_sdkless")
-                addOption("-f", fmtAudio)
-            },
-            "ios" to {
-                addOption("--extractor-args", "youtube:player_client=ios")
-                addOption("-f", fmtAudio)
-            },
-            "tv_embedded" to {
-                addOption("--extractor-args", "youtube:player_client=tv_embedded")
-                addOption("-f", fmtAudio)
-            },
-            "default" to {
-                addOption("-f", fmtAudio)
-            }
+        val fmtAudio = "bestaudio[ext=m4a][filesize<24M]/bestaudio[filesize<24M]/worstaudio/18"
+        val file = runClientCascade(
+            context = context,
+            url = url,
+            workDir = workDir,
+            outputName = "audio",
+            formatSpec = fmtAudio,
+            stagePrefix = "2/4",
+            onStatus = onStatus
         )
+        if (file.length() > 24_800_000L) {
+            val mb = file.length() / (1024 * 1024)
+            throw IllegalStateException("Audio is ${mb}MB (Groq Whisper free cap is 25MB). Try a video under ~60 mins.")
+        }
+        file
+    }
 
+    suspend fun downloadSourceVideo(
+        context: Context,
+        url: String,
+        highRes1080p: Boolean,
+        onStatus: (String) -> Unit = {}
+    ): File = withContext(Dispatchers.IO) {
+        ensureInit(context)
+        val maxH = if (highRes1080p) 1080 else 720
+        val cacheKey = sha1Short("${url.trim()}_$maxH")
+        val cacheDir = File(context.cacheDir, "fletch_video_cache").apply { mkdirs() }
+        val cached = File(cacheDir, "src_$cacheKey.mp4")
+        if (cached.exists() && cached.length() > 50_000L) {
+            onStatus("Using cached ${maxH}p source video...")
+            return@withContext cached
+        }
+
+        // Keep cache clean (retain last 2 source videos)
+        cacheDir.listFiles()
+            ?.sortedByDescending { it.lastModified() }
+            ?.drop(2)
+            ?.forEach { it.delete() }
+
+        val workDir = File(context.cacheDir, "fletch_video_work")
+        val fmt = "best[ext=mp4][vcodec^=avc1][height<=$maxH]/best[ext=mp4][height<=$maxH]/22/18/best[ext=mp4]"
+        val downloaded = runClientCascade(
+            context = context,
+            url = url,
+            workDir = workDir,
+            outputName = "video",
+            formatSpec = fmt,
+            stagePrefix = "Export",
+            onStatus = onStatus
+        )
+        downloaded.copyTo(cached, overwrite = true)
+        workDir.deleteRecursively()
+        cached
+    }
+
+    suspend fun downloadGameplayVideo(
+        context: Context,
+        url: String,
+        onStatus: (String) -> Unit = {}
+    ): File = withContext(Dispatchers.IO) {
+        ensureInit(context)
+        onStatus("Reading gameplay video title...")
+        val meta = runCatching { fetchMetadata(context, url, onStatus) }.getOrNull()
+        val cleanName = (meta?.title ?: "gameplay_${System.currentTimeMillis() % 10000}")
+            .replace(Regex("[^A-Za-z0-9]+"), "_")
+            .trim('_')
+            .take(32)
+            .ifBlank { "gameplay_${System.currentTimeMillis() % 10000}" }
+
+        val workDir = File(context.cacheDir, "fletch_gameplay_work")
+        val fmt = "bestvideo[ext=mp4][vcodec^=avc1][height<=720]/best[ext=mp4][height<=720]/18/best[ext=mp4]"
+        onStatus("Downloading gameplay B-roll ($cleanName)...")
+        val downloaded = runClientCascade(
+            context = context,
+            url = url,
+            workDir = workDir,
+            outputName = "gameplay",
+            formatSpec = fmt,
+            stagePrefix = "Gameplay",
+            onStatus = onStatus
+        )
+        val dest = File(MediaLibrary.gameplayDir(context), "$cleanName.mp4")
+        downloaded.copyTo(dest, overwrite = true)
+        workDir.deleteRecursively()
+        dest
+    }
+
+    private suspend fun runClientCascade(
+        context: Context,
+        url: String,
+        workDir: File,
+        outputName: String,
+        formatSpec: String,
+        stagePrefix: String,
+        onStatus: (String) -> Unit
+    ): File {
+        val clients = listOf("android_vr", "android_sdkless", "ios", "tv_embedded", "default")
         val errors = mutableListOf<String>()
         var didAutoUpdate = updatedThisSession
 
-        for ((idx, pair) in attempts.withIndex()) {
-            val (label, configure) = pair
+        for ((idx, clientName) in clients.withIndex()) {
             if (idx > 0) {
-                onStatus("2/4 Trying YouTube $label client...")
+                onStatus("$stagePrefix Trying YouTube $clientName client...")
             }
+            val extractorArgs = if (clientName == "default") null else "youtube:player_client=$clientName"
             try {
-                return@withContext executeAudioAttempt(url, workDir, configure)
+                return executeMediaDownload(url, workDir, outputName, formatSpec, extractorArgs)
             } catch (t: Throwable) {
                 if (!didAutoUpdate) {
                     didAutoUpdate = true
-                    onStatus("2/4 Updating yt-dlp to nightly build...")
+                    onStatus("$stagePrefix Updating yt-dlp to nightly build...")
                     runCatching { updateBinary(context) }
                     try {
-                        onStatus("2/4 Retrying $label after nightly update...")
-                        return@withContext executeAudioAttempt(url, workDir, configure)
+                        return executeMediaDownload(url, workDir, outputName, formatSpec, extractorArgs)
                     } catch (retryErr: Throwable) {
-                        errors.add("$label: ${shortError(retryErr)}")
+                        errors.add("$clientName: ${shortError(retryErr)}")
                     }
                 } else {
-                    errors.add("$label: ${shortError(t)}")
+                    errors.add("$clientName: ${shortError(t)}")
                 }
             }
         }
 
-        throw IllegalStateException("Audio download failed:\n" + errors.takeLast(3).joinToString("\n"))
+        throw IllegalStateException("Download failed:\n" + errors.takeLast(3).joinToString("\n"))
+    }
+
+    private fun executeMediaDownload(
+        url: String,
+        workDir: File,
+        outputName: String,
+        formatSpec: String,
+        extractorArgs: String?
+    ): File {
+        if (workDir.exists()) workDir.deleteRecursively()
+        workDir.mkdirs()
+
+        val req = YoutubeDLRequest(url.trim()).apply {
+            addOption("--no-playlist")
+            addOption("--no-warnings")
+            addOption("--force-ipv4")
+            addOption("--no-cache-dir")
+            addOption("--socket-timeout", "25")
+            addOption("--retries", "3")
+            addOption("--fragment-retries", "3")
+            if (extractorArgs != null) {
+                addOption("--extractor-args", extractorArgs)
+            }
+            addOption("-f", formatSpec)
+            addOption("-o", "${workDir.absolutePath}/$outputName.%(ext)s")
+        }
+        YoutubeDL.getInstance().execute(req)
+
+        return workDir.listFiles()
+            ?.filter { it.isFile && it.length() > 0L && !it.name.endsWith(".part") }
+            ?.maxByOrNull { it.length() }
+            ?: throw IllegalStateException("Download produced no file.")
     }
 
     private fun shortError(t: Throwable): String {
@@ -181,36 +287,8 @@ object YtDlpService {
         return errLine.replace("ERROR:", "").trim().take(120)
     }
 
-    private fun executeAudioAttempt(
-        url: String,
-        workDir: File,
-        configure: YoutubeDLRequest.() -> Unit
-    ): File {
-        if (workDir.exists()) workDir.deleteRecursively()
-        workDir.mkdirs()
-
-        val req = YoutubeDLRequest(url.trim()).apply {
-            addOption("--no-playlist")
-            addOption("--no-warnings")
-            addOption("--force-ipv4")
-            addOption("--no-cache-dir")
-            addOption("--socket-timeout", "20")
-            addOption("--retries", "3")
-            addOption("--fragment-retries", "3")
-            configure()
-            addOption("-o", "${workDir.absolutePath}/audio.%(ext)s")
-        }
-        YoutubeDL.getInstance().execute(req)
-
-        val file = workDir.listFiles()
-            ?.filter { it.isFile && it.length() > 0L && !it.name.endsWith(".part") }
-            ?.maxByOrNull { it.length() }
-            ?: throw IllegalStateException("Audio download produced no file.")
-
-        if (file.length() > 24_800_000L) {
-            val mb = file.length() / (1024 * 1024)
-            throw IllegalStateException("Audio is ${mb}MB (Groq Whisper free cap is 25MB). Try a video under ~60 mins.")
-        }
-        return file
+    private fun sha1Short(input: String): String {
+        val bytes = MessageDigest.getInstance("SHA-1").digest(input.toByteArray())
+        return bytes.take(6).joinToString("") { "%02x".format(it) }
     }
 }
