@@ -97,43 +97,49 @@ class ClipForegroundService : Service() {
     private fun runAnalyzeJob(url: String, brief: String, clipCount: Int) {
         currentJob = serviceScope.launch {
             try {
-                updateStage("analyze", 0.18f, "1/3 Reading metadata, heatmap & YT captions...")
+                updateStage("analyze", 0.20f, "1/3 Reading metadata, heatmap & YT captions...")
                 val (meta, ytTranscript) = YtDlpService.fetchMetadataAndCaptions(applicationContext, url) { msg ->
-                    updateStage("analyze", 0.35f, msg)
+                    updateStage("analyze", 0.42f, msg)
                 }
 
-                var transcriptSource = "YT captions"
-                val transcript = if (ytTranscript != null && ytTranscript.words.isNotEmpty()) {
-                    ytTranscript
-                } else {
-                    val groqKey = runCatching { KeyVault(applicationContext).getGroqKey() }.getOrDefault("")
-                    if (groqKey.isNotBlank()) {
-                        try {
-                            updateStage("analyze", 0.48f, "2/3 No YT captions — pulling small audio fallback...")
-                            val audioFile = YtDlpService.downloadAudio(applicationContext, url) { msg ->
-                                updateStage("analyze", 0.55f, msg)
-                            }
-                            transcriptSource = "Groq fallback"
-                            GroqWhisperClient.transcribe(groqKey, audioFile) { p, msg ->
-                                updateStage("analyze", p, msg)
-                            }
-                        } catch (_: Throwable) {
-                            transcriptSource = "heatmap only"
-                            TranscriptResult("", emptyList(), emptyList())
-                        }
-                    } else {
-                        transcriptSource = "heatmap only"
-                        TranscriptResult("", emptyList(), emptyList())
+                val hasCaptions = ytTranscript != null && ytTranscript.segments.isNotEmpty()
+                val transcript = ytTranscript ?: TranscriptResult("", emptyList(), emptyList())
+                val geminiKey = runCatching { KeyVault(applicationContext).getGeminiKey() }.getOrDefault("")
+
+                var modelUsed = "local · heatmap only"
+                val hooks = if (hasCaptions && geminiKey.isNotBlank()) {
+                    try {
+                        updateStage("analyze", 0.72f, "2/3 Scoring top $clipCount viral hooks via Gemini...")
+                        val (geminiModel, geminiHooks) = HookScorerClient.rankHooks(
+                            geminiKey = geminiKey,
+                            groqKey = "",
+                            meta = meta,
+                            transcript = transcript,
+                            brief = brief,
+                            clipCount = clipCount
+                        )
+                        modelUsed = "$geminiModel · YT captions"
+                        geminiHooks
+                    } catch (_: Throwable) {
+                        updateStage("analyze", 0.85f, "3/3 Gemini busy — falling back to local ranker...")
+                        modelUsed = "local fallback · YT captions"
+                        LocalHookFinder.rankHooks(
+                            meta = meta,
+                            transcript = transcript,
+                            brief = brief,
+                            clipCount = clipCount
+                        )
                     }
+                } else {
+                    updateStage("analyze", 0.85f, "3/3 Picking top $clipCount hooks locally...")
+                    modelUsed = if (hasCaptions) "local · YT captions" else "local · heatmap only"
+                    LocalHookFinder.rankHooks(
+                        meta = meta,
+                        transcript = transcript,
+                        brief = brief,
+                        clipCount = clipCount
+                    )
                 }
-
-                updateStage("analyze", 0.86f, "3/3 Picking top $clipCount hooks locally (0 AI)...")
-                val hooks = LocalHookFinder.rankHooks(
-                    meta = meta,
-                    transcript = transcript,
-                    brief = brief,
-                    clipCount = clipCount
-                )
 
                 ClipJobManager.setAnalysisComplete(
                     AnalysisResult(
@@ -142,7 +148,7 @@ class ClipForegroundService : Service() {
                         videoUrl = url,
                         heatmapPeaksCount = meta.heatmapPeaks.size,
                         wordCount = transcript.words.size,
-                        modelUsed = "local · $transcriptSource (0 AI)",
+                        modelUsed = modelUsed,
                         hooks = hooks,
                         transcript = transcript
                     )
