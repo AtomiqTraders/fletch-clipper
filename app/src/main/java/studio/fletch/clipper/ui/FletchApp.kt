@@ -282,7 +282,7 @@ private fun ClipStudioTab(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column {
-                Text("FLETCH STUDIO · v0.4.2", color = Violet, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text("FLETCH STUDIO · v0.4.3", color = Violet, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 Text("Auto Clipper", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.ExtraBold)
             }
             Surface(

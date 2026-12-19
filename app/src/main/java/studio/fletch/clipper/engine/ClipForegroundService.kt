@@ -97,31 +97,38 @@ class ClipForegroundService : Service() {
     private fun runAnalyzeJob(url: String, brief: String, clipCount: Int) {
         currentJob = serviceScope.launch {
             try {
-                val vault = KeyVault(applicationContext)
-                val groqKey = vault.getGroqKey()
-                val geminiKey = vault.getGeminiKey()
-                if (groqKey.isBlank() || geminiKey.isBlank()) {
-                    throw IllegalStateException("Add both Groq and Gemini keys in the Vault tab first.")
+                updateStage("analyze", 0.18f, "1/3 Reading metadata, heatmap & YT captions...")
+                val (meta, ytTranscript) = YtDlpService.fetchMetadataAndCaptions(applicationContext, url) { msg ->
+                    updateStage("analyze", 0.35f, msg)
                 }
 
-                updateStage("analyze", 0.15f, "1/4 Reading video metadata & YouTube replay heatmap...")
-                val meta = YtDlpService.fetchMetadata(applicationContext, url) { msg ->
-                    updateStage("analyze", 0.22f, msg)
+                var transcriptSource = "YT captions"
+                val transcript = if (ytTranscript != null && ytTranscript.words.isNotEmpty()) {
+                    ytTranscript
+                } else {
+                    val groqKey = runCatching { KeyVault(applicationContext).getGroqKey() }.getOrDefault("")
+                    if (groqKey.isNotBlank()) {
+                        try {
+                            updateStage("analyze", 0.48f, "2/3 No YT captions — pulling small audio fallback...")
+                            val audioFile = YtDlpService.downloadAudio(applicationContext, url) { msg ->
+                                updateStage("analyze", 0.55f, msg)
+                            }
+                            transcriptSource = "Groq fallback"
+                            GroqWhisperClient.transcribe(groqKey, audioFile) { p, msg ->
+                                updateStage("analyze", p, msg)
+                            }
+                        } catch (_: Throwable) {
+                            transcriptSource = "heatmap only"
+                            TranscriptResult("", emptyList(), emptyList())
+                        }
+                    } else {
+                        transcriptSource = "heatmap only"
+                        TranscriptResult("", emptyList(), emptyList())
+                    }
                 }
 
-                updateStage("analyze", 0.40f, "2/4 Pulling lightweight audio (${meta.title.take(28)})...")
-                val audioFile = YtDlpService.downloadAudio(applicationContext, url) { msg ->
-                    updateStage("analyze", 0.50f, msg)
-                }
-
-                val mb = String.format(Locale.US, "%.1f", audioFile.length() / (1024.0 * 1024.0))
-                updateStage("analyze", 0.70f, "3/4 Transcribing ${mb}MB audio via Groq Whisper...")
-                val transcript = GroqWhisperClient.transcribe(groqKey, audioFile) { p, msg -> updateStage("analyze", p, msg) }
-
-                updateStage("analyze", 0.88f, "4/4 Scoring top $clipCount viral hooks via Gemini...")
-                val (modelUsed, hooks) = HookScorerClient.rankHooks(
-                    geminiKey = geminiKey,
-                    groqKey = groqKey,
+                updateStage("analyze", 0.86f, "3/3 Picking top $clipCount hooks locally (0 AI)...")
+                val hooks = LocalHookFinder.rankHooks(
                     meta = meta,
                     transcript = transcript,
                     brief = brief,
@@ -135,7 +142,7 @@ class ClipForegroundService : Service() {
                         videoUrl = url,
                         heatmapPeaksCount = meta.heatmapPeaks.size,
                         wordCount = transcript.words.size,
-                        modelUsed = modelUsed,
+                        modelUsed = "local · $transcriptSource (0 AI)",
                         hooks = hooks,
                         transcript = transcript
                     )
