@@ -1,6 +1,7 @@
 package studio.fletch.clipper.engine
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -35,10 +36,10 @@ object GroqWhisperClient {
 
     private val client = OkHttpClient.Builder()
         .dns(ipv4FirstDns)
-        .connectTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(60, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
-        .callTimeout(180, TimeUnit.SECONDS)
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(120, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
+        .callTimeout(210, TimeUnit.SECONDS)
         .build()
 
     private class CountingFileRequestBody(
@@ -86,33 +87,57 @@ object GroqWhisperClient {
         }
 
         val mb = String.format(Locale.US, "%.1f", audioFile.length() / (1024.0 * 1024.0))
-        onProgress(0.56f, "3/4 Uploading ${mb}MB audio to Groq (0%)...")
+        var lastPct = 0
+        var lastErr: Throwable? = null
 
-        val fileBody = CountingFileRequestBody(audioFile, mime.toMediaType()) { pct ->
-            if (pct < 100) {
-                val p = 0.56f + (pct / 100f) * 0.22f
-                onProgress(p, "3/4 Uploading ${mb}MB audio to Groq ($pct%)...")
-            } else {
-                onProgress(0.80f, "3/4 Uploaded ${mb}MB — waiting for Groq Whisper...")
+        for (attempt in 1..2) {
+            try {
+                lastPct = 0
+                val prefix = if (attempt == 1) "3/4" else "3/4 Retry"
+                onProgress(0.56f, "$prefix Uploading ${mb}MB audio to Groq (0%)...")
+
+                val fileBody = CountingFileRequestBody(audioFile, mime.toMediaType()) { pct ->
+                    lastPct = pct
+                    if (pct < 100) {
+                        val p = 0.56f + (pct / 100f) * 0.22f
+                        onProgress(p, "$prefix Uploading ${mb}MB audio to Groq ($pct%)...")
+                    } else {
+                        onProgress(0.80f, "3/4 Uploaded ${mb}MB — waiting for Groq Whisper...")
+                    }
+                }
+
+                val body = MultipartBody.Builder()
+                    .setType(MultipartBody.FORM)
+                    .addFormDataPart("file", uploadName, fileBody)
+                    .addFormDataPart("model", "whisper-large-v3-turbo")
+                    .addFormDataPart("response_format", "verbose_json")
+                    .addFormDataPart("timestamp_granularities[]", "segment")
+                    .addFormDataPart("timestamp_granularities[]", "word")
+                    .build()
+
+                val req = Request.Builder()
+                    .url("https://api.groq.com/openai/v1/audio/transcriptions")
+                    .addHeader("Authorization", "Bearer ${apiKey.trim()}")
+                    .post(body)
+                    .build()
+
+                val raw = executeCancellable(req)
+                return@withContext parseTranscript(raw)
+            } catch (e: IOException) {
+                lastErr = e
+                if (attempt == 1) {
+                    onProgress(0.56f, "3/4 Connection timed out at $lastPct% — retrying...")
+                    delay(2000L)
+                }
             }
         }
 
-        val body = MultipartBody.Builder()
-            .setType(MultipartBody.FORM)
-            .addFormDataPart("file", uploadName, fileBody)
-            .addFormDataPart("model", "whisper-large-v3-turbo")
-            .addFormDataPart("response_format", "verbose_json")
-            .addFormDataPart("timestamp_granularities[]", "segment")
-            .addFormDataPart("timestamp_granularities[]", "word")
-            .build()
+        throw IllegalStateException(
+            "Groq Whisper timed out at $lastPct% (${mb}MB upload): ${lastErr?.message ?: "network timeout"}"
+        )
+    }
 
-        val req = Request.Builder()
-            .url("https://api.groq.com/openai/v1/audio/transcriptions")
-            .addHeader("Authorization", "Bearer ${apiKey.trim()}")
-            .post(body)
-            .build()
-
-        val raw = executeCancellable(req)
+    private fun parseTranscript(raw: String): TranscriptResult {
         val json = JSONObject(raw)
         val fullText = json.optString("text", "")
 
@@ -152,7 +177,7 @@ object GroqWhisperClient {
             }
         }
 
-        TranscriptResult(fullText = fullText, segments = segments, words = words)
+        return TranscriptResult(fullText = fullText, segments = segments, words = words)
     }
 
     private suspend fun executeCancellable(req: Request): String =

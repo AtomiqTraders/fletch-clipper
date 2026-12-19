@@ -121,7 +121,7 @@ object YtDlpService {
     ): File = withContext(Dispatchers.IO) {
         ensureInit(context)
         val workDir = File(context.cacheDir, "fletch_audio_work")
-        val fmtAudio = "bestaudio[ext=m4a][filesize<24M]/bestaudio[filesize<24M]/worstaudio/18"
+        val fmtAudio = "worstaudio[ext=m4a]/worstaudio[ext=webm]/worstaudio/bestaudio[filesize<24M]/18"
         val file = runClientCascade(
             context = context,
             url = url,

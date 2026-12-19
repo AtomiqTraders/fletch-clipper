@@ -282,7 +282,7 @@ private fun ClipStudioTab(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column {
-                Text("FLETCH STUDIO · v0.4", color = Violet, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text("FLETCH STUDIO · v0.4.1", color = Violet, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 Text("Auto Clipper", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.ExtraBold)
             }
             Surface(
@@ -428,7 +428,7 @@ private fun ClipStudioTab(
                     FilterChip(
                         selected = !exportConfig.highRes1080p,
                         onClick = { onConfigChange(exportConfig.copy(highRes1080p = false)) },
-                        label = { Text("720p Fast", fontSize = 12.sp) }
+                        label = { Text("720p", fontSize = 12.sp) }
                     )
                     FilterChip(
                         selected = exportConfig.highRes1080p,
