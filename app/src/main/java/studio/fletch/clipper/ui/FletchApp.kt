@@ -171,7 +171,7 @@ private fun ClipStudioTab(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column {
-                Text("FLETCH STUDIO · v0.3.1", color = Violet, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text("FLETCH STUDIO · v0.3.2", color = Violet, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 Text("Auto Clipper", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.ExtraBold)
             }
             Surface(
@@ -303,7 +303,7 @@ private fun ClipStudioTab(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            "Running in background — safe to switch tabs/apps",
+                            "Running in background · safe to switch apps", modifier = Modifier.weight(1f).padding(end = 8.dp),
                             color = Emerald,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
@@ -312,7 +312,7 @@ private fun ClipStudioTab(
                             onClick = { ClipForegroundService.cancel(context) },
                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
                         ) {
-                            Text("Cancel", color = Rose, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text("Cancel", color = Rose, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                         }
                     }
                     Text(jobState.stageLabel, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)

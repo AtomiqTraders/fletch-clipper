@@ -28,9 +28,12 @@ object YtDlpService {
 
     suspend fun updateBinary(context: Context): String = withContext(Dispatchers.IO) {
         ensureInit(context)
-        val status = YoutubeDL.getInstance().updateYoutubeDL(context.applicationContext)
+        val status = YoutubeDL.getInstance().updateYoutubeDL(
+            context.applicationContext,
+            YoutubeDL.UpdateChannel._NIGHTLY
+        )
         updatedThisSession = true
-        "yt-dlp update: ${status?.name ?: "DONE"}"
+        "yt-dlp nightly: ${status?.name ?: "DONE"}"
     }
 
     suspend fun fetchMetadata(
@@ -40,19 +43,23 @@ object YtDlpService {
     ): VideoMetadata = withContext(Dispatchers.IO) {
         ensureInit(context)
         try {
-            runFetchMetadata(url)
+            runFetchMetadata(url, null)
         } catch (firstErr: Throwable) {
             if (!updatedThisSession) {
-                onStatus("1/4 Updating yt-dlp binary and retrying metadata...")
+                onStatus("1/4 Updating yt-dlp (nightly) and retrying metadata...")
                 runCatching { updateBinary(context) }
-                runFetchMetadata(url)
-            } else {
-                throw firstErr
+                try {
+                    return@withContext runFetchMetadata(url, null)
+                } catch (_: Throwable) {
+                    // Fall through to android_vr client
+                }
             }
+            onStatus("1/4 Retrying metadata via Android VR client...")
+            runFetchMetadata(url, "youtube:player_client=android_vr")
         }
     }
 
-    private fun runFetchMetadata(url: String): VideoMetadata {
+    private fun runFetchMetadata(url: String, extractorArgs: String?): VideoMetadata {
         val req = YoutubeDLRequest(url.trim()).apply {
             addOption("--dump-single-json")
             addOption("--no-playlist")
@@ -60,7 +67,11 @@ object YtDlpService {
             addOption("--skip-download")
             addOption("--force-ipv4")
             addOption("--no-cache-dir")
+            addOption("--socket-timeout", "20")
             addOption("--retries", "3")
+            if (extractorArgs != null) {
+                addOption("--extractor-args", extractorArgs)
+            }
         }
         val res = YoutubeDL.getInstance().execute(req)
         val raw = res.out.orEmpty()
@@ -109,46 +120,65 @@ object YtDlpService {
         ensureInit(context)
         val workDir = File(context.cacheDir, "fletch_audio_work")
 
+        val fmtAudio = "bestaudio[ext=m4a][filesize<24M]/bestaudio[filesize<24M]/worstaudio/18"
         val attempts: List<Pair<String, YoutubeDLRequest.() -> Unit>> = listOf(
+            "android_vr" to {
+                addOption("--extractor-args", "youtube:player_client=android_vr")
+                addOption("-f", fmtAudio)
+            },
+            "android_sdkless" to {
+                addOption("--extractor-args", "youtube:player_client=android_sdkless")
+                addOption("-f", fmtAudio)
+            },
+            "ios" to {
+                addOption("--extractor-args", "youtube:player_client=ios")
+                addOption("-f", fmtAudio)
+            },
+            "tv_embedded" to {
+                addOption("--extractor-args", "youtube:player_client=tv_embedded")
+                addOption("-f", fmtAudio)
+            },
             "default" to {
-                addOption("-f", "bestaudio[filesize<24M]/worstaudio[ext=m4a]/worstaudio/best[filesize<24M]")
-            },
-            "android_tv" to {
-                addOption("--extractor-args", "youtube:player_client=android,tv,mweb")
-                addOption("-f", "bestaudio/worstaudio/b")
-            },
-            "tv_safari" to {
-                addOption("--extractor-args", "youtube:player_client=tv,web_safari")
-                addOption("-f", "bestaudio/b")
+                addOption("-f", fmtAudio)
             }
         )
 
-        var lastError: Throwable? = null
+        val errors = mutableListOf<String>()
         var didAutoUpdate = updatedThisSession
 
-        for ((label, configure) in attempts) {
+        for ((idx, pair) in attempts.withIndex()) {
+            val (label, configure) = pair
+            if (idx > 0) {
+                onStatus("2/4 Trying YouTube $label client...")
+            }
             try {
                 return@withContext executeAudioAttempt(url, workDir, configure)
             } catch (t: Throwable) {
-                lastError = t
                 if (!didAutoUpdate) {
                     didAutoUpdate = true
-                    onStatus("2/4 YouTube returned 403 — auto-updating yt-dlp binary...")
+                    onStatus("2/4 Updating yt-dlp to nightly build...")
                     runCatching { updateBinary(context) }
                     try {
-                        onStatus("2/4 Retrying audio pull after yt-dlp update...")
+                        onStatus("2/4 Retrying $label after nightly update...")
                         return@withContext executeAudioAttempt(url, workDir, configure)
                     } catch (retryErr: Throwable) {
-                        lastError = retryErr
+                        errors.add("$label: ${shortError(retryErr)}")
                     }
-                }
-                if (label == "default") {
-                    onStatus("2/4 Switching YouTube player client to bypass 403...")
+                } else {
+                    errors.add("$label: ${shortError(t)}")
                 }
             }
         }
 
-        throw lastError ?: IllegalStateException("Audio download failed.")
+        throw IllegalStateException("Audio download failed:\n" + errors.takeLast(3).joinToString("\n"))
+    }
+
+    private fun shortError(t: Throwable): String {
+        val raw = t.message.orEmpty().trim()
+        val errLine = raw.lines().lastOrNull { it.contains("ERROR:", ignoreCase = true) }
+            ?: raw.lines().lastOrNull { it.isNotBlank() }
+            ?: t.javaClass.simpleName
+        return errLine.replace("ERROR:", "").trim().take(120)
     }
 
     private fun executeAudioAttempt(
@@ -164,8 +194,9 @@ object YtDlpService {
             addOption("--no-warnings")
             addOption("--force-ipv4")
             addOption("--no-cache-dir")
-            addOption("--retries", "5")
-            addOption("--fragment-retries", "5")
+            addOption("--socket-timeout", "20")
+            addOption("--retries", "3")
+            addOption("--fragment-retries", "3")
             configure()
             addOption("-o", "${workDir.absolutePath}/audio.%(ext)s")
         }
