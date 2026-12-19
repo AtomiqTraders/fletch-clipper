@@ -13,6 +13,9 @@ object YtDlpService {
     @Volatile
     private var initialized = false
 
+    @Volatile
+    private var updatedThisSession = false
+
     fun ensureInit(context: Context) {
         if (initialized) return
         synchronized(this) {
@@ -26,16 +29,38 @@ object YtDlpService {
     suspend fun updateBinary(context: Context): String = withContext(Dispatchers.IO) {
         ensureInit(context)
         val status = YoutubeDL.getInstance().updateYoutubeDL(context.applicationContext)
+        updatedThisSession = true
         "yt-dlp update: ${status?.name ?: "DONE"}"
     }
 
-    suspend fun fetchMetadata(context: Context, url: String): VideoMetadata = withContext(Dispatchers.IO) {
+    suspend fun fetchMetadata(
+        context: Context,
+        url: String,
+        onStatus: (String) -> Unit = {}
+    ): VideoMetadata = withContext(Dispatchers.IO) {
         ensureInit(context)
+        try {
+            runFetchMetadata(url)
+        } catch (firstErr: Throwable) {
+            if (!updatedThisSession) {
+                onStatus("1/4 Updating yt-dlp binary and retrying metadata...")
+                runCatching { updateBinary(context) }
+                runFetchMetadata(url)
+            } else {
+                throw firstErr
+            }
+        }
+    }
+
+    private fun runFetchMetadata(url: String): VideoMetadata {
         val req = YoutubeDLRequest(url.trim()).apply {
             addOption("--dump-single-json")
             addOption("--no-playlist")
             addOption("--no-warnings")
             addOption("--skip-download")
+            addOption("--force-ipv4")
+            addOption("--no-cache-dir")
+            addOption("--retries", "3")
         }
         val res = YoutubeDL.getInstance().execute(req)
         val raw = res.out.orEmpty()
@@ -73,19 +98,75 @@ object YtDlpService {
             }
         }
 
-        VideoMetadata(title = title, durationSec = duration, heatmapPeaks = peaks)
+        return VideoMetadata(title = title, durationSec = duration, heatmapPeaks = peaks)
     }
 
-    suspend fun downloadAudio(context: Context, url: String): File = withContext(Dispatchers.IO) {
+    suspend fun downloadAudio(
+        context: Context,
+        url: String,
+        onStatus: (String) -> Unit = {}
+    ): File = withContext(Dispatchers.IO) {
         ensureInit(context)
         val workDir = File(context.cacheDir, "fletch_audio_work")
+
+        val attempts: List<Pair<String, YoutubeDLRequest.() -> Unit>> = listOf(
+            "default" to {
+                addOption("-f", "bestaudio[filesize<24M]/worstaudio[ext=m4a]/worstaudio/best[filesize<24M]")
+            },
+            "android_tv" to {
+                addOption("--extractor-args", "youtube:player_client=android,tv,mweb")
+                addOption("-f", "bestaudio/worstaudio/b")
+            },
+            "tv_safari" to {
+                addOption("--extractor-args", "youtube:player_client=tv,web_safari")
+                addOption("-f", "bestaudio/b")
+            }
+        )
+
+        var lastError: Throwable? = null
+        var didAutoUpdate = updatedThisSession
+
+        for ((label, configure) in attempts) {
+            try {
+                return@withContext executeAudioAttempt(url, workDir, configure)
+            } catch (t: Throwable) {
+                lastError = t
+                if (!didAutoUpdate) {
+                    didAutoUpdate = true
+                    onStatus("2/4 YouTube returned 403 — auto-updating yt-dlp binary...")
+                    runCatching { updateBinary(context) }
+                    try {
+                        onStatus("2/4 Retrying audio pull after yt-dlp update...")
+                        return@withContext executeAudioAttempt(url, workDir, configure)
+                    } catch (retryErr: Throwable) {
+                        lastError = retryErr
+                    }
+                }
+                if (label == "default") {
+                    onStatus("2/4 Switching YouTube player client to bypass 403...")
+                }
+            }
+        }
+
+        throw lastError ?: IllegalStateException("Audio download failed.")
+    }
+
+    private fun executeAudioAttempt(
+        url: String,
+        workDir: File,
+        configure: YoutubeDLRequest.() -> Unit
+    ): File {
         if (workDir.exists()) workDir.deleteRecursively()
         workDir.mkdirs()
 
         val req = YoutubeDLRequest(url.trim()).apply {
             addOption("--no-playlist")
             addOption("--no-warnings")
-            addOption("-f", "worstaudio[ext=m4a]/bestaudio[ext=m4a][filesize<24M]/worstaudio")
+            addOption("--force-ipv4")
+            addOption("--no-cache-dir")
+            addOption("--retries", "5")
+            addOption("--fragment-retries", "5")
+            configure()
             addOption("-o", "${workDir.absolutePath}/audio.%(ext)s")
         }
         YoutubeDL.getInstance().execute(req)
@@ -93,12 +174,12 @@ object YtDlpService {
         val file = workDir.listFiles()
             ?.filter { it.isFile && it.length() > 0L && !it.name.endsWith(".part") }
             ?.maxByOrNull { it.length() }
-            ?: throw IllegalStateException("Audio download failed. Check link or update yt-dlp.")
+            ?: throw IllegalStateException("Audio download produced no file.")
 
         if (file.length() > 24_800_000L) {
             val mb = file.length() / (1024 * 1024)
             throw IllegalStateException("Audio is ${mb}MB (Groq Whisper free cap is 25MB). Try a video under ~60 mins.")
         }
-        file
+        return file
     }
 }

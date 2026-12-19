@@ -24,7 +24,6 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import java.util.Locale
 import kotlinx.coroutines.launch
 import studio.fletch.clipper.engine.*
 import studio.fletch.clipper.network.ApiTester
@@ -43,12 +42,15 @@ private val Muted = Color(0xFFA1A1B5)
 fun FletchApp(sharedUrl: String, onClearSharedUrl: () -> Unit) {
     val context = LocalContext.current
     val vault = remember { KeyVault(context) }
+    val jobState by ClipJobManager.state.collectAsState()
 
     var activeTab by remember { mutableIntStateOf(0) }
     var groqKey by remember { mutableStateOf(vault.getGroqKey()) }
     var geminiKey by remember { mutableStateOf(vault.getGeminiKey()) }
     var videoUrl by remember { mutableStateOf(sharedUrl) }
-    var analysisResult by remember { mutableStateOf<AnalysisResult?>(null) }
+    var brief by remember { mutableStateOf("") }
+    var formatMode by remember { mutableStateOf("center") }
+    var clipCount by remember { mutableIntStateOf(3) }
 
     LaunchedEffect(sharedUrl) {
         if (sharedUrl.isNotBlank()) {
@@ -78,7 +80,7 @@ fun FletchApp(sharedUrl: String, onClearSharedUrl: () -> Unit) {
                         selected = activeTab == 0,
                         onClick = { activeTab = 0 },
                         icon = { Icon(Icons.Rounded.PlayArrow, contentDescription = "Clip") },
-                        label = { Text("Clip") }
+                        label = { Text(if (jobState.running) "Clip · Running" else "Clip") }
                     )
                     NavigationBarItem(
                         selected = activeTab == 1,
@@ -105,14 +107,18 @@ fun FletchApp(sharedUrl: String, onClearSharedUrl: () -> Unit) {
                     0 -> ClipStudioTab(
                         videoUrl = videoUrl,
                         onUrlChange = { videoUrl = it },
-                        groqKey = groqKey,
-                        geminiKey = geminiKey,
+                        brief = brief,
+                        onBriefChange = { brief = it },
+                        formatMode = formatMode,
+                        onFormatChange = { formatMode = it },
+                        clipCount = clipCount,
+                        onClipCountChange = { clipCount = it },
+                        keysReady = keysCount == 2,
                         keysCount = keysCount,
-                        analysisResult = analysisResult,
-                        onAnalysisComplete = { analysisResult = it },
+                        jobState = jobState,
                         onOpenVault = { activeTab = 2 }
                     )
-                    1 -> ClipsLibraryTab(analysisResult)
+                    1 -> ClipsLibraryTab(jobState.analysisResult)
                     2 -> KeyVaultTab(
                         groqKey = groqKey,
                         geminiKey = geminiKey,
@@ -138,26 +144,19 @@ fun FletchApp(sharedUrl: String, onClearSharedUrl: () -> Unit) {
 private fun ClipStudioTab(
     videoUrl: String,
     onUrlChange: (String) -> Unit,
-    groqKey: String,
-    geminiKey: String,
+    brief: String,
+    onBriefChange: (String) -> Unit,
+    formatMode: String,
+    onFormatChange: (String) -> Unit,
+    clipCount: Int,
+    onClipCountChange: (Int) -> Unit,
+    keysReady: Boolean,
     keysCount: Int,
-    analysisResult: AnalysisResult?,
-    onAnalysisComplete: (AnalysisResult) -> Unit,
+    jobState: ClipJobState,
     onOpenVault: () -> Unit
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var brief by remember { mutableStateOf("") }
-    var formatMode by remember { mutableStateOf("center") }
-    var clipCount by remember { mutableIntStateOf(3) }
-
-    var running by remember { mutableStateOf(false) }
-    var stageLabel by remember { mutableStateOf("") }
-    var stageProgress by remember { mutableFloatStateOf(0f) }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
     var copiedNotice by remember { mutableStateOf<String?>(null) }
-
-    val keysReady = groqKey.isNotBlank() && geminiKey.isNotBlank()
 
     Column(
         modifier = Modifier
@@ -172,7 +171,7 @@ private fun ClipStudioTab(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column {
-                Text("FLETCH STUDIO · v0.3", color = Violet, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text("FLETCH STUDIO · v0.3.1", color = Violet, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 Text("Auto Clipper", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.ExtraBold)
             }
             Surface(
@@ -233,7 +232,7 @@ private fun ClipStudioTab(
                 Text("CAMPAIGN BRIEF (OPTIONAL)", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 OutlinedTextField(
                     value = brief,
-                    onValueChange = { brief = it },
+                    onValueChange = onBriefChange,
                     placeholder = { Text("e.g. Funny rage moments, 25-45s, punchy hook in first 2s", color = Muted, fontSize = 13.sp) },
                     minLines = 2,
                     maxLines = 3,
@@ -257,75 +256,30 @@ private fun ClipStudioTab(
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("OUTPUT PRESET", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = formatMode == "center", onClick = { formatMode = "center" }, label = { Text("9:16 Center") })
-                    FilterChip(selected = formatMode == "split", onClick = { formatMode = "split" }, label = { Text("Split Screen") })
+                    FilterChip(selected = formatMode == "center", onClick = { onFormatChange("center") }, label = { Text("9:16 Center") })
+                    FilterChip(selected = formatMode == "split", onClick = { onFormatChange("split") }, label = { Text("Split Screen") })
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = clipCount == 3, onClick = { clipCount = 3 }, label = { Text("Top 3 Clips") })
-                    FilterChip(selected = clipCount == 5, onClick = { clipCount = 5 }, label = { Text("Top 5 Clips") })
+                    FilterChip(selected = clipCount == 3, onClick = { onClipCountChange(3) }, label = { Text("Top 3 Clips") })
+                    FilterChip(selected = clipCount == 5, onClick = { onClipCountChange(5) }, label = { Text("Top 5 Clips") })
                 }
             }
         }
 
         Button(
-            enabled = !running,
+            enabled = !jobState.running,
             onClick = {
-                errorMsg = null
                 copiedNotice = null
+                ClipJobManager.clearError()
                 when {
                     !keysReady -> {
-                        errorMsg = "Add both Groq and Gemini keys in the Vault tab first."
-                        return@Button
+                        ClipJobManager.setError("Add both Groq and Gemini keys in the Vault tab first.")
                     }
                     videoUrl.isBlank() -> {
-                        errorMsg = "Paste a YouTube link (or use Share → Fletch from YouTube)."
-                        return@Button
+                        ClipJobManager.setError("Paste a YouTube link (or use Share → Fletch from YouTube).")
                     }
-                }
-                scope.launch {
-                    running = true
-                    try {
-                        stageProgress = 0.15f
-                        stageLabel = "1/4 Reading video metadata & YouTube replay heatmap..."
-                        val meta = YtDlpService.fetchMetadata(context, videoUrl)
-
-                        stageProgress = 0.40f
-                        stageLabel = "2/4 Pulling lightweight audio track (${meta.title.take(28)})..."
-                        val audioFile = YtDlpService.downloadAudio(context, videoUrl)
-
-                        stageProgress = 0.68f
-                        val mb = String.format(Locale.US, "%.1f", audioFile.length() / (1024.0 * 1024.0))
-                        stageLabel = "3/4 Transcribing ${mb}MB audio via Groq Whisper..."
-                        val transcript = GroqWhisperClient.transcribe(groqKey, audioFile)
-
-                        stageProgress = 0.88f
-                        stageLabel = "4/4 Scoring top $clipCount viral hooks via Gemini..."
-                        val (modelUsed, hooks) = HookScorerClient.rankHooks(
-                            geminiKey = geminiKey,
-                            groqKey = groqKey,
-                            meta = meta,
-                            transcript = transcript,
-                            brief = brief,
-                            clipCount = clipCount
-                        )
-
-                        stageProgress = 1f
-                        onAnalysisComplete(
-                            AnalysisResult(
-                                videoTitle = meta.title,
-                                durationSec = meta.durationSec,
-                                videoUrl = videoUrl.trim(),
-                                heatmapPeaksCount = meta.heatmapPeaks.size,
-                                wordCount = transcript.words.size,
-                                modelUsed = modelUsed,
-                                hooks = hooks,
-                                transcript = transcript
-                            )
-                        )
-                    } catch (t: Throwable) {
-                        errorMsg = t.message ?: t.javaClass.simpleName
-                    } finally {
-                        running = false
+                    else -> {
+                        ClipForegroundService.start(context, videoUrl, brief, clipCount)
                     }
                 }
             },
@@ -333,19 +287,37 @@ private fun ClipStudioTab(
             colors = ButtonDefaults.buttonColors(containerColor = Violet),
             modifier = Modifier.fillMaxWidth().height(54.dp)
         ) {
-            Text(if (running) "Analyzing Video..." else "Find Viral Hooks", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            Text(if (jobState.running) "Analyzing in Background..." else "Find Viral Hooks", fontSize = 16.sp, fontWeight = FontWeight.Bold)
         }
 
-        if (running) {
+        if (jobState.running) {
             Card(
                 colors = CardDefaults.cardColors(containerColor = FieldDark),
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(stageLabel, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Running in background — safe to switch tabs/apps",
+                            color = Emerald,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        TextButton(
+                            onClick = { ClipForegroundService.cancel(context) },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                        ) {
+                            Text("Cancel", color = Rose, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    Text(jobState.stageLabel, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                     LinearProgressIndicator(
-                        progress = { stageProgress },
+                        progress = { jobState.stageProgress },
                         color = Violet,
                         trackColor = CardDark,
                         modifier = Modifier.fillMaxWidth()
@@ -354,7 +326,7 @@ private fun ClipStudioTab(
             }
         }
 
-        errorMsg?.let { err ->
+        jobState.errorMsg?.let { err ->
             Card(
                 colors = CardDefaults.cardColors(containerColor = Rose.copy(alpha = 0.14f)),
                 shape = RoundedCornerShape(16.dp),
@@ -368,7 +340,7 @@ private fun ClipStudioTab(
             Text(notice, color = Emerald, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
         }
 
-        analysisResult?.let { result ->
+        jobState.analysisResult?.let { result ->
             Card(
                 colors = CardDefaults.cardColors(containerColor = CardDark),
                 shape = RoundedCornerShape(18.dp),
