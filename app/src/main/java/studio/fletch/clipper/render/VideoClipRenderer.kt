@@ -71,6 +71,7 @@ object VideoClipRenderer {
 
         val composition: Composition = if (useSplit && gameplayFile != null) {
             buildSplitComposition(
+                context = context,
                 sourceVideo = sourceVideo,
                 gameplayFile = gameplayFile,
                 startMs = startMs,
@@ -192,6 +193,7 @@ object VideoClipRenderer {
     }
 
     private fun buildSplitComposition(
+        context: Context,
         sourceVideo: File,
         gameplayFile: File,
         startMs: Long,
@@ -228,55 +230,61 @@ object VideoClipRenderer {
             )
             .build()
 
-        // Build muted gameplay sequence (slice fresh window if long, or repeat if Short)
-        val gameplayDurMs = (MediaLibrary.getVideoDurationSec(gameplayFile) * 1000.0).toLong()
+        // Start with the user's selected gameplay file, then switch through other saved gameplay files
+        val selectedDurMs = (MediaLibrary.getVideoDurationSec(gameplayFile) * 1000.0).toLong()
             .coerceAtLeast(3_000L)
-        val gameplayItems = mutableListOf<EditedMediaItem>()
-        val gameplayScale = Presentation.createForWidthAndHeight(
-            outW,
-            halfH,
-            Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
-        )
+        val otherClips = MediaLibrary.listGameplayAssets(context)
+            .filter {
+                it.file.absolutePath != gameplayFile.absolutePath &&
+                    it.file.exists() &&
+                    it.file.length() > 0L &&
+                    it.durationSec >= 2.0
+            }
+            .map { it.file to (it.durationSec * 1000.0).toLong() }
+            .shuffled()
 
-        if (gameplayDurMs >= clipDurMs + 1_000L) {
-            val maxStart = (gameplayDurMs - clipDurMs).coerceAtLeast(1L)
-            val sliceStart = Random.nextLong(0L, maxStart)
+        val playlist = listOf(gameplayFile to selectedDurMs) + otherClips
+        val gameplayItems = mutableListOf<EditedMediaItem>()
+        var remaining = clipDurMs
+        var idx = 0
+
+        while (remaining > 0L && idx < 20) {
+            if (remaining < 250L && gameplayItems.isNotEmpty()) break
+
+            val (clipFile, clipLenMs) = playlist[idx % playlist.size]
+            val segLen = minOf(remaining, clipLenMs)
+            val sliceStart = if (clipLenMs >= segLen + 1_000L) {
+                val minStart = if (clipLenMs > segLen + 5_000L) 3_000L else 0L
+                val maxStart = (clipLenMs - segLen).coerceAtLeast(minStart + 1L)
+                Random.nextLong(minStart, maxStart)
+            } else {
+                0L
+            }
+
             val gpItem = MediaItem.Builder()
-                .setUri(Uri.fromFile(gameplayFile))
+                .setUri(Uri.fromFile(clipFile))
                 .setClippingConfiguration(
                     MediaItem.ClippingConfiguration.Builder()
                         .setStartPositionMs(sliceStart)
-                        .setEndPositionMs(sliceStart + clipDurMs)
+                        .setEndPositionMs(sliceStart + segLen)
                         .build()
                 )
                 .build()
+
+            val gameplayScale = Presentation.createForWidthAndHeight(
+                outW,
+                halfH,
+                Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
+            )
+
             gameplayItems.add(
                 EditedMediaItem.Builder(gpItem)
                     .setRemoveAudio(true)
                     .setEffects(Effects(emptyList(), listOf(gameplayScale)))
                     .build()
             )
-        } else {
-            var remaining = clipDurMs
-            while (remaining > 0L) {
-                val segLen = minOf(remaining, gameplayDurMs)
-                val gpItem = MediaItem.Builder()
-                    .setUri(Uri.fromFile(gameplayFile))
-                    .setClippingConfiguration(
-                        MediaItem.ClippingConfiguration.Builder()
-                            .setStartPositionMs(0L)
-                            .setEndPositionMs(segLen)
-                            .build()
-                    )
-                    .build()
-                gameplayItems.add(
-                    EditedMediaItem.Builder(gpItem)
-                        .setRemoveAudio(true)
-                        .setEffects(Effects(emptyList(), listOf(gameplayScale)))
-                        .build()
-                )
-                remaining -= segLen
-            }
+            remaining -= segLen
+            idx++
         }
 
         val compositorSettings = object : VideoCompositorSettings {
