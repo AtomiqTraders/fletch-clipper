@@ -27,6 +27,8 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -569,7 +571,9 @@ private fun ClipStudioTab(
             }
 
             result.hooks.forEach { hook ->
-                val (startSec, endSec) = trimOverrides[hook.rank] ?: (hook.startSec to hook.endSec)
+                val overridePair: Pair<Double, Double>? = trimOverrides[hook.rank]
+                val startSec = overridePair?.first ?: hook.startSec
+                val endSec = overridePair?.second ?: hook.endSec
                 val clipLen = (endSec - startSec).toInt().coerceAtLeast(1)
                 val badgeColor = when {
                     hook.viralScore >= 85 -> Emerald
