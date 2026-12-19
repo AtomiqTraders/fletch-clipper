@@ -5,6 +5,7 @@
     <application
         android:label="Fletch"
         android:icon="@drawable/ic_fletch_logo"
+        android:extractNativeLibs="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
         <activity
             android:name=".MainActivity"

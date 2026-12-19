@@ -1,5 +1,6 @@
 package studio.fletch.clipper.ui
 
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.foundation.background
@@ -23,7 +24,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.util.Locale
 import kotlinx.coroutines.launch
+import studio.fletch.clipper.engine.*
 import studio.fletch.clipper.network.ApiTester
 import studio.fletch.clipper.vault.KeyVault
 
@@ -32,6 +35,7 @@ private val CardDark = Color(0xFF171722)
 private val FieldDark = Color(0xFF1F1F2E)
 private val Violet = Color(0xFF8B5CF6)
 private val Emerald = Color(0xFF10B981)
+private val Amber = Color(0xFFF59E0B)
 private val Rose = Color(0xFFF43F5E)
 private val Muted = Color(0xFFA1A1B5)
 
@@ -44,6 +48,7 @@ fun FletchApp(sharedUrl: String, onClearSharedUrl: () -> Unit) {
     var groqKey by remember { mutableStateOf(vault.getGroqKey()) }
     var geminiKey by remember { mutableStateOf(vault.getGeminiKey()) }
     var videoUrl by remember { mutableStateOf(sharedUrl) }
+    var analysisResult by remember { mutableStateOf<AnalysisResult?>(null) }
 
     LaunchedEffect(sharedUrl) {
         if (sharedUrl.isNotBlank()) {
@@ -100,11 +105,14 @@ fun FletchApp(sharedUrl: String, onClearSharedUrl: () -> Unit) {
                     0 -> ClipStudioTab(
                         videoUrl = videoUrl,
                         onUrlChange = { videoUrl = it },
-                        keysReady = keysCount == 2,
+                        groqKey = groqKey,
+                        geminiKey = geminiKey,
                         keysCount = keysCount,
+                        analysisResult = analysisResult,
+                        onAnalysisComplete = { analysisResult = it },
                         onOpenVault = { activeTab = 2 }
                     )
-                    1 -> ClipsLibraryTab()
+                    1 -> ClipsLibraryTab(analysisResult)
                     2 -> KeyVaultTab(
                         groqKey = groqKey,
                         geminiKey = geminiKey,
@@ -130,15 +138,26 @@ fun FletchApp(sharedUrl: String, onClearSharedUrl: () -> Unit) {
 private fun ClipStudioTab(
     videoUrl: String,
     onUrlChange: (String) -> Unit,
-    keysReady: Boolean,
+    groqKey: String,
+    geminiKey: String,
     keysCount: Int,
+    analysisResult: AnalysisResult?,
+    onAnalysisComplete: (AnalysisResult) -> Unit,
     onOpenVault: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var brief by remember { mutableStateOf("") }
     var formatMode by remember { mutableStateOf("center") }
-    var clipCount by remember { mutableIntStateOf(5) }
-    var statusMsg by remember { mutableStateOf<String?>(null) }
+    var clipCount by remember { mutableIntStateOf(3) }
+
+    var running by remember { mutableStateOf(false) }
+    var stageLabel by remember { mutableStateOf("") }
+    var stageProgress by remember { mutableFloatStateOf(0f) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var copiedNotice by remember { mutableStateOf<String?>(null) }
+
+    val keysReady = groqKey.isNotBlank() && geminiKey.isNotBlank()
 
     Column(
         modifier = Modifier
@@ -153,7 +172,7 @@ private fun ClipStudioTab(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column {
-                Text("FLETCH STUDIO", color = Violet, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text("FLETCH STUDIO · v0.3", color = Violet, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 Text("Auto Clipper", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.ExtraBold)
             }
             Surface(
@@ -238,63 +257,210 @@ private fun ClipStudioTab(
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("OUTPUT PRESET", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = formatMode == "center",
-                        onClick = { formatMode = "center" },
-                        label = { Text("9:16 Center") }
-                    )
-                    FilterChip(
-                        selected = formatMode == "split",
-                        onClick = { formatMode = "split" },
-                        label = { Text("Split Screen") }
-                    )
+                    FilterChip(selected = formatMode == "center", onClick = { formatMode = "center" }, label = { Text("9:16 Center") })
+                    FilterChip(selected = formatMode == "split", onClick = { formatMode = "split" }, label = { Text("Split Screen") })
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = clipCount == 3,
-                        onClick = { clipCount = 3 },
-                        label = { Text("Top 3 Clips") }
-                    )
-                    FilterChip(
-                        selected = clipCount == 5,
-                        onClick = { clipCount = 5 },
-                        label = { Text("Top 5 Clips") }
-                    )
+                    FilterChip(selected = clipCount == 3, onClick = { clipCount = 3 }, label = { Text("Top 3 Clips") })
+                    FilterChip(selected = clipCount == 5, onClick = { clipCount = 5 }, label = { Text("Top 5 Clips") })
                 }
             }
         }
 
         Button(
+            enabled = !running,
             onClick = {
-                statusMsg = when {
-                    !keysReady -> "Add both Groq and Gemini keys in the Vault tab first."
-                    videoUrl.isBlank() -> "Paste a YouTube link (or use Share → Fletch from YouTube)."
-                    else -> "Queued $clipCount ${if (formatMode == "center") "9:16" else "Split"} clips for:\n$videoUrl\n\nNext build (v0.3) connects yt-dlp + Groq Whisper + Gemini hook scoring."
+                errorMsg = null
+                copiedNotice = null
+                when {
+                    !keysReady -> {
+                        errorMsg = "Add both Groq and Gemini keys in the Vault tab first."
+                        return@Button
+                    }
+                    videoUrl.isBlank() -> {
+                        errorMsg = "Paste a YouTube link (or use Share → Fletch from YouTube)."
+                        return@Button
+                    }
+                }
+                scope.launch {
+                    running = true
+                    try {
+                        stageProgress = 0.15f
+                        stageLabel = "1/4 Reading video metadata & YouTube replay heatmap..."
+                        val meta = YtDlpService.fetchMetadata(context, videoUrl)
+
+                        stageProgress = 0.40f
+                        stageLabel = "2/4 Pulling lightweight audio track (${meta.title.take(28)})..."
+                        val audioFile = YtDlpService.downloadAudio(context, videoUrl)
+
+                        stageProgress = 0.68f
+                        val mb = String.format(Locale.US, "%.1f", audioFile.length() / (1024.0 * 1024.0))
+                        stageLabel = "3/4 Transcribing ${mb}MB audio via Groq Whisper..."
+                        val transcript = GroqWhisperClient.transcribe(groqKey, audioFile)
+
+                        stageProgress = 0.88f
+                        stageLabel = "4/4 Scoring top $clipCount viral hooks via Gemini..."
+                        val (modelUsed, hooks) = HookScorerClient.rankHooks(
+                            geminiKey = geminiKey,
+                            groqKey = groqKey,
+                            meta = meta,
+                            transcript = transcript,
+                            brief = brief,
+                            clipCount = clipCount
+                        )
+
+                        stageProgress = 1f
+                        onAnalysisComplete(
+                            AnalysisResult(
+                                videoTitle = meta.title,
+                                durationSec = meta.durationSec,
+                                videoUrl = videoUrl.trim(),
+                                heatmapPeaksCount = meta.heatmapPeaks.size,
+                                wordCount = transcript.words.size,
+                                modelUsed = modelUsed,
+                                hooks = hooks,
+                                transcript = transcript
+                            )
+                        )
+                    } catch (t: Throwable) {
+                        errorMsg = t.message ?: t.javaClass.simpleName
+                    } finally {
+                        running = false
+                    }
                 }
             },
             shape = RoundedCornerShape(16.dp),
             colors = ButtonDefaults.buttonColors(containerColor = Violet),
             modifier = Modifier.fillMaxWidth().height(54.dp)
         ) {
-            Text("Find Viral Hooks", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            Text(if (running) "Analyzing Video..." else "Find Viral Hooks", fontSize = 16.sp, fontWeight = FontWeight.Bold)
         }
 
-        statusMsg?.let { msg ->
+        if (running) {
             Card(
                 colors = CardDefaults.cardColors(containerColor = FieldDark),
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text(msg, color = Color.White, fontSize = 13.sp, lineHeight = 19.sp, modifier = Modifier.padding(14.dp))
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stageLabel, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    LinearProgressIndicator(
+                        progress = { stageProgress },
+                        color = Violet,
+                        trackColor = CardDark,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        }
+
+        errorMsg?.let { err ->
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Rose.copy(alpha = 0.14f)),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(err, color = Rose, fontSize = 13.sp, lineHeight = 19.sp, modifier = Modifier.padding(14.dp))
+            }
+        }
+
+        copiedNotice?.let { notice ->
+            Text(notice, color = Emerald, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        }
+
+        analysisResult?.let { result ->
+            Card(
+                colors = CardDefaults.cardColors(containerColor = CardDark),
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("SCANNED SOURCE", color = Emerald, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    Text(result.videoTitle, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        "${formatSec(result.durationSec)} · ${result.wordCount} timed words · ${result.heatmapPeaksCount} replay spikes · ${result.modelUsed}",
+                        color = Muted,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+
+            result.hooks.forEach { hook ->
+                val clipLen = (hook.endSec - hook.startSec).toInt().coerceAtLeast(1)
+                val badgeColor = when {
+                    hook.viralScore >= 85 -> Emerald
+                    hook.viralScore >= 70 -> Amber
+                    else -> Muted
+                }
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = CardDark),
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "#${hook.rank} · ${formatSec(hook.startSec)} → ${formatSec(hook.endSec)} (${clipLen}s)",
+                                color = Violet,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Surface(color = badgeColor.copy(alpha = 0.16f), shape = RoundedCornerShape(99.dp)) {
+                                Text(
+                                    "${hook.viralScore}/100",
+                                    color = badgeColor,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+
+                        Text(hook.title, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+
+                        if (hook.hookLine.isNotBlank()) {
+                            Surface(color = FieldDark, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
+                                Text(
+                                    "\"${hook.hookLine}\"",
+                                    color = Color(0xFFE2E2F0),
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
+                        }
+
+                        if (hook.reason.isNotBlank()) {
+                            Text(hook.reason, color = Muted, fontSize = 12.sp, lineHeight = 18.sp)
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                val text = "${hook.title} | ${formatSec(hook.startSec)}-${formatSec(hook.endSec)} | ${result.videoUrl}"
+                                cm.setPrimaryClip(ClipData.newPlainText("Fletch Hook", text))
+                                copiedNotice = "Copied #${hook.rank} timestamps to clipboard."
+                            },
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("Copy Timestamps", fontSize = 12.sp)
+                        }
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun ClipsLibraryTab() {
+private fun ClipsLibraryTab(analysisResult: AnalysisResult?) {
     Column(
-        modifier = Modifier.fillMaxSize().padding(24.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -305,9 +471,15 @@ private fun ClipsLibraryTab() {
         ) {
             Column(modifier = Modifier.padding(22.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("EXPORTS · MOVIES/FLETCH", color = Violet, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                Text("No exported clips yet", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                 Text(
-                    "Finished 9:16 vertical MP4 clips with burned-in captions will appear here ready to preview and share to your mom's Content Rewards account.",
+                    if (analysisResult != null) "${analysisResult.hooks.size} hooks ready for v0.4 GPU Export"
+                    else "No exported clips yet",
+                    color = Color.White,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    "v0.4 adds Media3 hardware rendering so each ranked hook exports directly into Movies/Fletch/ as a 9:16 vertical MP4 with burned-in captions.",
                     color = Muted,
                     fontSize = 13.sp,
                     lineHeight = 19.sp
@@ -324,6 +496,7 @@ private fun KeyVaultTab(
     onSaveKeys: (String, String) -> Unit,
     onClearAll: () -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var groqInput by remember(groqKey) { mutableStateOf(groqKey) }
     var geminiInput by remember(geminiKey) { mutableStateOf(geminiKey) }
@@ -334,6 +507,8 @@ private fun KeyVaultTab(
     var testingGroq by remember { mutableStateOf(false) }
     var testingGemini by remember { mutableStateOf(false) }
     var saveBanner by remember { mutableStateOf<String?>(null) }
+    var updatingYtDlp by remember { mutableStateOf(false) }
+    var ytDlpStatus by remember { mutableStateOf<String?>(null) }
 
     val visual = if (showKeys) VisualTransformation.None else PasswordVisualTransformation()
 
@@ -464,6 +639,41 @@ private fun KeyVaultTab(
 
         saveBanner?.let {
             Text(it, color = Emerald, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CardDark),
+            shape = RoundedCornerShape(20.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("EXTRACTOR ENGINE (YT-DLP)", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "If YouTube ever blocks a download, tap here to pull the latest yt-dlp binary directly on your phone.",
+                    color = Muted,
+                    fontSize = 12.sp
+                )
+                OutlinedButton(
+                    enabled = !updatingYtDlp,
+                    onClick = {
+                        scope.launch {
+                            updatingYtDlp = true
+                            ytDlpStatus = try {
+                                YtDlpService.updateBinary(context)
+                            } catch (t: Throwable) {
+                                "Update error: ${t.message}"
+                            }
+                            updatingYtDlp = false
+                        }
+                    },
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text(if (updatingYtDlp) "Updating yt-dlp..." else "Update yt-dlp Binary")
+                }
+                ytDlpStatus?.let {
+                    Text(it, color = Emerald, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
         }
 
         TextButton(
