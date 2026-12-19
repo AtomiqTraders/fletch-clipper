@@ -255,7 +255,7 @@ private fun ClipStudioTab(
     val context = LocalContext.current
     var copiedNotice by remember { mutableStateOf<String?>(null) }
     var trimOverrides by remember(jobState.analysisResult) {
-        mutableStateOf>>(emptyMap())
+        mutableStateOf<Map<Int, Pair<Double, Double>>>(emptyMap())
     }
 
     val logoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
