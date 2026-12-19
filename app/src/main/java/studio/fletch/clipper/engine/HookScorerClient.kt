@@ -28,7 +28,8 @@ object HookScorerClient {
     ): Pair<String, List<HookCandidate>> = withContext(Dispatchers.IO) {
         val transcriptLines = buildString {
             for (seg in transcript.segments) {
-                append("[${String.format(Locale.US, "\%.1f", seg.startSec)}s] ${seg.text}\n")
+                val ts = String.format(Locale.US, "%.1f", seg.startSec)
+                appendLine("[" + ts + "s] " + seg.text)
             }
         }
         val heatmapText = if (meta.heatmapPeaks.isEmpty()) {
@@ -38,7 +39,7 @@ object HookScorerClient {
                 val s = String.format(Locale.US, "%.0f", p.startSec)
                 val e = String.format(Locale.US, "%.0f", p.endSec)
                 val v = String.format(Locale.US, "%.2f", p.intensity)
-                "- ${formatSec(p.startSec)} (${s}s to ${e}s) — replay intensity$v"
+                "- " + formatSec(p.startSec) + " (" + s + "s to " + e + "s) — replay intensity " + v
             }
         }
 
@@ -56,13 +57,13 @@ object HookScorerClient {
 
         var lastError = "No AI provider succeeded"
         if (geminiKey.isNotBlank()) {
-            for (model in listOf("gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash")) {
+            for (model in listOf("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen")) {
                 try {
                     val raw = callGemini(geminiKey, model, prompt)
                     val hooks = parseHooks(raw, meta.durationSec, clipCount)
                     if (hooks.isNotEmpty()) return@withContext model to hooks
                 } catch (e: Exception) {
-                    lastError = "$model:${e.message}"
+                    lastError = "$model: ${e.message}"
                 }
             }
         }
@@ -95,12 +96,14 @@ object HookScorerClient {
         brief: String,
         clipCount: Int,
         transcriptLines: String
-    ): String = """
+    ): String {
+        val dur = String.format(Locale.US, "%.0f", durationSec)
+        return """
 You are an elite short-form viral video editor for TikTok, Reels, and YouTube Shorts.
 Pick the top $clipCount standalone vertical clip moments from this video.
 
 Video Title: $title
-Total Duration: ${String.format(Locale.US, "%.0f", durationSec)} seconds
+Total Duration: $dur seconds
 Campaign Brief: $brief
 
 YouTube Most Replayed Heatmap Spikes:
@@ -128,6 +131,7 @@ Rules:
 Timestamped Transcript:
 $transcriptLines
 """.trimIndent()
+    }
 
     private fun callGemini(apiKey: String, model: String, prompt: String): String {
         val payload = JSONObject().apply {
@@ -146,7 +150,7 @@ $transcriptLines
 
         client.newCall(req).execute().use { res ->
             val raw = res.body?.string().orEmpty()
-            if (!res.isSuccessful) throw IllegalStateException("HTTP ${res.code}:${raw.take(150)}")
+            if (!res.isSuccessful) throw IllegalStateException("HTTP ${res.code}: ${raw.take(150)}")
             val root = JSONObject(raw)
             return root.getJSONArray("candidates")
                 .getJSONObject(0)
@@ -174,7 +178,7 @@ $transcriptLines
 
         client.newCall(req).execute().use { res ->
             val raw = res.body?.string().orEmpty()
-            if (!res.isSuccessful) throw IllegalStateException("HTTP ${res.code}:${raw.take(150)}")
+            if (!res.isSuccessful) throw IllegalStateException("HTTP ${res.code}: ${raw.take(150)}")
             val root = JSONObject(raw)
             return root.getJSONArray("choices")
                 .getJSONObject(0)
@@ -184,10 +188,11 @@ $transcriptLines
     }
 
     private fun parseHooks(rawText: String, maxDuration: Double, limit: Int): List<HookCandidate> {
+        val fence = "`".repeat(3)
         val cleaned = rawText.trim()
-            .removePrefix("```json")
-            .removePrefix("```")
-            .removeSuffix("```")
+            .removePrefix("${fence}json")
+            .removePrefix(fence)
+            .removeSuffix(fence)
             .trim()
         val startBrace = cleaned.indexOf('{')
         val endBrace = cleaned.lastIndexOf('}')
