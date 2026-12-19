@@ -81,7 +81,7 @@ class ClipForegroundService : Service() {
 
                 val mb = String.format(Locale.US, "%.1f", audioFile.length() / (1024.0 * 1024.0))
                 updateStage(0.70f, "3/4 Transcribing ${mb}MB audio via Groq Whisper...")
-                val transcript = GroqWhisperClient.transcribe(groqKey, audioFile)
+                val transcript = GroqWhisperClient.transcribe(groqKey, audioFile) { p, msg -> updateStage(p, msg) }
 
                 updateStage(0.88f, "4/4 Scoring top $clipCount viral hooks via Gemini...")
                 val (modelUsed, hooks) = HookScorerClient.rankHooks(
